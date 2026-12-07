@@ -9,6 +9,9 @@ No build step, dependencies, or package manager are required. Open `index.html` 
 ## Controls
 
 - Use the pointer to rotate the bouquet and see the flowers from another angle.
+- Scroll or pinch to zoom.
+- Press `Space` to pause and `R` to restart the withering.
+- Add `?t=90` to the URL to jump ahead in time.
 - Resize the browser window to adjust the canvas.
 
 The scene is generated in the page with a fixed random seed, so its geometry is repeatable between loads.
