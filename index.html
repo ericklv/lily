@@ -3,20 +3,44 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Lily Point-Lines</title>
+<title>Lilies That Never Wilt</title>
 <style>
+  @font-face{font-family:"Dancing Script";font-weight:500;font-display:swap;src:url(fonts/dancing-script-500.woff2) format("woff2")}
   html,body{margin:0;height:100%;background:#000;overflow:hidden}
   canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
   canvas.dragging{cursor:grabbing}
+  #msg{pointer-events:none;cursor:default}
 </style>
 </head>
 <body>
 <canvas id="gl"></canvas>
+<canvas id="msg"></canvas>
 <script>
 
 const TAU = Math.PI * 2;
 const cv = document.getElementById('gl');
 const gl = cv.getContext('webgl', { antialias: true, alpha: false, preserveDrawingBuffer: true });
+
+// texts come from content.json, then URL overrides (see README); the last phrase stays on screen
+const CONTENT = { title: 'Lilies That Never Wilt', lang: 'en', phrases: [], petalPhrase: 0 };
+let contentReady = false;
+fetch('content.json', { cache: 'no-cache' })
+  .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+  .then(mergeContent, e => console.warn('content.json not loaded, text disabled:', e.message))
+  .finally(() => { applyUrlContent(CONTENT, new URLSearchParams(location.search)); contentReady = true; });
+function mergeContent(j) {
+  if (!j || typeof j !== 'object') return;
+  for (const k of ['title', 'lang']) if (typeof j[k] === 'string' && j[k].trim()) CONTENT[k] = j[k].trim();
+  if (Array.isArray(j.phrases)) CONTENT.phrases = j.phrases.filter(v => typeof v === 'string' && v.trim()).map(v => v.trim());
+  if (Number.isInteger(j.petalPhrase)) CONTENT.petalPhrase = j.petalPhrase;
+}
+// ?msg=(repeatable) ?title= ?petal= ; custom phrases disable the petal drop unless ?petal= is given
+function applyUrlContent(c, q) {
+  if (q.has('msg')) { c.phrases = q.getAll('msg').map(v => v.trim()).filter(Boolean); c.petalPhrase = 0; }
+  if (q.get('title')?.trim()) c.title = q.get('title').trim();
+  if (q.has('petal')) c.petalPhrase = Number(q.get('petal')) || 0;   // 1-based, 0 = never
+  document.title = c.title; document.documentElement.lang = c.lang;
+}
 
 const CONFIG = {
   seed: 20261204,
@@ -42,6 +66,13 @@ const CONFIG = {
     wiltSeconds: 150, wiltStart: 0.4,              // dying lily fades in real time from wiltStart to 1
     dyingDrops: [[0.58, 0], [0.7, 3], [0.82, 1], [0.93, 4]],  // [wither, petal index]
     pollenPerSecond: 3, pollenMax: 40,
+  },
+  message: {
+    startAt: 0.8,                  // fraction of the camera intro after which the first phrase forms
+    form: 8, hold: 9, scatter: 4, gap: 0.8, flight: 2.6,  // seconds per phrase phase; flight = pollen rise time per grain
+    font: '500 SIZEpx "Dancing Script", Georgia, serif', fontFamily: 'Dancing Script',
+    maxSize: 0.085, maxHeight: 0.05,   // font size caps as fractions of the screen width and height
+    colors: [[255, 214, 110], [240, 196, 70], [255, 232, 160]], weights: [0.5, 0.3, 0.2],  // pollen golds
   },
   quality: {
     adaptive: true, sampleMs: 1000, decreaseBelowFPS: 20, increaseAboveFPS: 38,
@@ -804,11 +835,165 @@ function stepPollen(dt) {
   upload(pollenBuf, pollenData.subarray(0, POLLEN.length * 11));
 }
 
+// message overlay: pollen streams rise from the bouquet and settle into the letters in random order, later dissolving upward
+const msgCv = document.getElementById('msg'), mctx = msgCv.getContext('2d');
+let msgPhrase = -1, msgParticles = [], msgText = null, bouquetTopPx = 0;
+let msgClock = -1, msgPetalDropped = false, msgAnthers = [], fontReady = false;   // msgClock: real seconds since the text started
+document.fonts.load(`500 40px "${CONFIG.message.fontFamily}"`).catch(() => {}).finally(() => { fontReady = true; msgPhrase = -1; });
+setTimeout(() => { fontReady = true; }, 4000);                                    // never block the text on a slow font
+const textReady = () => fontReady && contentReady;
+const GRAIN_COLORS = CONFIG.message.colors.map(c => `rgb(${c.join(',')})`);   // hard square grains, like the flower points
+function wrapLines(ctx, text, maxW) {
+  const lines = []; let line = '';
+  for (const word of text.split(' ')) {
+    const next = line ? line + ' ' + word : word;
+    if (line && ctx.measureText(next).width > maxW) { lines.push(line); line = word; } else line = next;
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+// wrap into the same number of lines but as even as possible, so no word is left alone on the last line
+function balancedLines(ctx, text, maxW) {
+  const n = wrapLines(ctx, text, maxW).length;
+  let lo = maxW / n * 0.9, hi = maxW;
+  for (let i = 0; i < 12; i++) { const mid = (lo + hi) / 2; if (wrapLines(ctx, text, mid).length > n) lo = mid; else hi = mid; }
+  return wrapLines(ctx, text, hi);
+}
+// sample the phrase into target points (device px) inside the free band above the bouquet, tagged by glyph
+function textTargets(text, w, top, bottom, maxSize, maxPx) {
+  const off = document.createElement('canvas'), ctx = off.getContext('2d'), boxH = Math.max(bottom - top, w * 0.12);
+  off.width = w; off.height = Math.ceil(boxH);
+  let size = Math.min(boxH * 0.42, w * maxSize, maxPx), lines;
+  for (;;) {
+    ctx.font = CONFIG.message.font.replace('SIZE', size);
+    lines = balancedLines(ctx, text, Math.min(w * 0.86, size * 24));   // cap the measure so long lines stay readable
+    if (lines.length * size * 1.3 <= boxH * 0.92 || size < 10) break;
+    size *= 0.93;
+  }
+  ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  const lh = size * 1.3, y0 = boxH / 2 - (lines.length - 1) * lh / 2;
+  lines.forEach((l, i) => ctx.fillText(l, w / 2, y0 + i * lh));
+  const glyphs = [];
+  lines.forEach((l, i) => {
+    const left = w / 2 - ctx.measureText(l).width / 2;
+    for (let k = 0; k < l.length; k++) {
+      if (l[k] === ' ') continue;
+      glyphs.push({ ch: l[k], x0: left + ctx.measureText(l.slice(0, k)).width, x1: left + ctx.measureText(l.slice(0, k + 1)).width, line: i, y: top + y0 + i * lh });
+    }
+  });
+  const img = ctx.getImageData(0, 0, off.width, off.height).data, step = Math.max(3, Math.round(size / 7)), pts = [];   // sparse: grains only hint the shape
+  for (let y = 0; y < off.height; y += step) for (let x = 0; x < w; x += step)
+    if (img[(y * w + x) * 4 + 3] > 110) {
+      const line = clamp(Math.round((y - y0) / lh), 0, lines.length - 1);
+      let glyph = 0, best = Infinity;
+      glyphs.forEach((g, k) => { if (g.line !== line) return; const d = x < g.x0 ? g.x0 - x : x > g.x1 ? x - g.x1 : 0; if (d < best) { best = d; glyph = k; } });
+      pts.push([x + (Math.random() - 0.5) * step * 0.3, top + y + (Math.random() - 0.5) * step * 0.3, glyph]);
+    }
+  return { pts, size, glyphs, rows: lines.map((l, i) => ({ text: l, y: top + y0 + i * lh })) };
+}
+function buildMessage(idx) {
+  const m = CONFIG.message, w = msgCv.width, h = msgCv.height, last = idx === CONTENT.phrases.length - 1;
+  const { pts, size, glyphs, rows } = textTargets(CONTENT.phrases[idx], w, h * 0.06, Math.min(bouquetTopPx - h * 0.03, h * 0.5), m.maxSize, h * m.maxHeight);
+  // pollen sources: anthers of the lilies facing the viewer that are on screen right now
+  const visible = msgAnthers.map((a, i) => ({ ...a, i })).filter(a => a.x > w * 0.04 && a.x < w * 0.96 && a.y > bouquetTopPx && a.y < h * 0.98);
+  const depth = visible.map(a => a.w).sort((a, b) => a - b), near = depth[Math.floor(depth.length * 0.6)] ?? Infinity;
+  const sources = visible.filter(a => a.w <= near).map(a => a.i);
+  let xMin = Infinity, xMax = -Infinity; for (const g of glyphs) { xMin = Math.min(xMin, g.x0); xMax = Math.max(xMax, g.x1); }
+  // each glyph gets a random start, a source spot among the flowers and a shared sway, so its grains travel as one stream;
+  // once they land the solid glyph fades in and the grains melt into it
+  const streams = glyphs.map(g => {
+    const start = Math.random() * Math.max(0.5, m.form - m.flight - 1);
+    return {
+      ...g, start, land: start + 0.5 + m.flight, fade: (g.x0 - xMin) / Math.max(1, xMax - xMin),
+      ai: sources.length ? sources[Math.random() * sources.length | 0] : -1,
+      ox: w * (0.34 + 0.32 * Math.random()), oy: bouquetTopPx + h * (0.04 + 0.1 * Math.random()),   // fallback source
+      sway: (Math.random() - 0.5) * w * 0.12,
+    };
+  });
+  msgText = { size, font: m.font.replace('SIZE', size), streams, rows, x: w / 2, color: GRAIN_COLORS[0], last,
+    landed: Math.max(...streams.map(st => st.land)) + 0.3 };
+  msgParticles = pts.map(([tx, ty, g]) => {
+    let r = Math.random(), c = 0; while (c < m.colors.length - 1 && (r -= m.weights[c]) > 0) c++;
+    const st = streams[g], a = Math.random() * TAU, d = size * (st.ai >= 0 ? 0.12 : 0.5) * Math.sqrt(Math.random());
+    return {
+      tx, ty, c, st, seed: Math.random(), delay: st.start + 0.5 * Math.random(),
+      dx: Math.cos(a) * d, dy: Math.sin(a) * d * 0.5, r: Math.max(0.6, size / 60),
+    };
+  });
+}
+const msgPeriod = () => { const m = CONFIG.message; return m.form + m.hold + m.scatter + m.gap; };
+const phraseAt = clock => Math.min(Math.floor(clock / msgPeriod()), CONTENT.phrases.length - 1);
+// tap: complete the forming text, then dissolve it, then skip to the next phrase; the last one only completes
+function advanceMessage() {
+  const m = CONFIG.message, period = msgPeriod();
+  if (msgClock < 0) { if (textReady()) msgClock = 0; return; }
+  if (!CONTENT.phrases.length) return;
+  const idx = phraseAt(msgClock), base = idx * period;
+  if (msgText && idx === msgPhrase && msgClock < base + msgText.landed) { msgClock = base + msgText.landed; return; }
+  if (idx === CONTENT.phrases.length - 1) return;
+  msgClock = msgClock < base + m.form + m.hold ? base + m.form + m.hold : base + period;
+}
+function drawMessage(elapsed) {
+  const m = CONFIG.message, period = msgPeriod();
+  mctx.clearRect(0, 0, msgCv.width, msgCv.height);
+  if (elapsed < 0) return;
+  if (!CONTENT.phrases.length) return;
+  const idx = phraseAt(elapsed), local = elapsed - idx * period;
+  if (idx !== msgPhrase) { msgPhrase = idx; buildMessage(idx); }
+  if (idx === CONTENT.petalPhrase - 1 && !msgPetalDropped && local >= m.form - 0.3) {                          // the "almost all" joke
+    msgPetalDropped = true;
+    const next = [0, 3, 1, 4].find(i => !dying.dropped.has(i));
+    if (next !== undefined) dropPetal(dying, next);
+  }
+  const dissolveAt = msgText.last ? Infinity : m.form + m.hold;
+  const out = st => clamp((local - dissolveAt - st.fade * m.scatter * 0.45) / (m.scatter * 0.55));
+  mctx.font = msgText.font; mctx.textBaseline = 'middle'; mctx.fillStyle = msgText.color;
+  if (local >= msgText.landed && local < dissolveAt) {
+    // fully formed: draw whole lines so the script font keeps its proper joins and kerning
+    mctx.textAlign = 'center';
+    for (const row of msgText.rows) mctx.fillText(row.text, msgText.x, row.y);
+  } else {
+    // solid glyphs fade in as their pollen lands and vanish quickly when they break back into grains
+    mctx.textAlign = 'left';
+    for (const st of msgText.streams) {
+      const a = smooth(st.land - 0.6, st.land + 0.3, local) * (1 - smooth(0, 0.2, out(st)));
+      if (a <= 0.01) continue;
+      mctx.globalAlpha = a;
+      mctx.fillText(st.ch, st.x0, st.y);
+    }
+  }
+  for (const p of msgParticles) {
+    const f = clamp((local - p.delay) / m.flight);
+    if (f <= 0) continue;
+    const e = smooth(0, 1, f), k = 1 - e, q = out(p.st), src = msgAnthers[p.st.ai];
+    const sx = (src ? src.x : p.st.ox) + p.dx, sy = (src ? src.y : p.st.oy) + p.dy;   // leaves its anther, tracked live
+    // gentle floating rise: bezier with a sideways control point shared by the glyph's stream
+    const cx = (sx + p.tx) / 2 + p.st.sway, cy = Math.min(sy, p.ty) + (sy - p.ty) * 0.35;
+    let x = k * k * sx + 2 * k * e * cx + e * e * p.tx, y = k * k * sy + 2 * k * e * cy + e * e * p.ty;
+    x += Math.sin(f * 7 + p.seed * 20) * msgText.size * 0.12 * (1 - f);        // drifting sway that calms on arrival
+    let a = smooth(0, 0.2, f) * (1 - smooth(p.st.land - 0.3, p.st.land + 0.5, local));   // melts into the solid glyph
+    if (q > 0) {
+      // the glyph breaks into grains that drift back down into their anther, each leaving a touch later
+      const r = smooth(0, 1, clamp((q - p.seed * 0.2) / 0.8)), k2 = 1 - r;
+      const bx = (p.tx + sx) / 2 - p.st.sway, by = Math.max(p.ty, sy) - (sy - p.ty) * 0.3;
+      x = k2 * k2 * p.tx + 2 * k2 * r * bx + r * r * sx + Math.sin(r * 6 + p.seed * 20) * msgText.size * 0.1 * r * k2;
+      y = k2 * k2 * p.ty + 2 * k2 * r * by + r * r * sy;
+      a = 1 - smooth(0.8, 1, r);
+    }
+    if (a <= 0.01) continue;
+    mctx.globalAlpha = Math.min(1, a);
+    mctx.fillStyle = GRAIN_COLORS[p.c];
+    mctx.fillRect(x - p.r, y - p.r, p.r * 2, p.r * 2);
+  }
+  mctx.globalAlpha = 1;
+}
+
 let W, H, DPR;
 function resize() {
   DPR = Math.min(window.devicePixelRatio || 1, 2);
   W = innerWidth; H = innerHeight; cv.width = W * DPR; cv.height = H * DPR;
   gl.viewport(0, 0, cv.width, cv.height);
+  msgCv.width = cv.width; msgCv.height = cv.height; msgPhrase = -1;   // rebuild text targets for the new size
 }
 addEventListener('resize', resize); resize();
 
@@ -866,6 +1051,12 @@ function endPointer(e) {
     dragPointer = null; pinchDistance = 0; cv.classList.remove('dragging');
   }
 }
+let tap = null;
+cv.addEventListener('pointerdown', e => { tap = pointers.size === 1 ? { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now() } : null; });
+cv.addEventListener('pointerup', e => {
+  if (tap && tap.id === e.pointerId && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) < 8 && performance.now() - tap.t < 350) advanceMessage();
+  tap = null;
+});
 cv.addEventListener('pointerup', endPointer);
 cv.addEventListener('pointercancel', endPointer);
 cv.addEventListener('lostpointercapture', endPointer);
@@ -884,7 +1075,7 @@ addEventListener('keydown', e => {
 });
 
 function frameLoop(now) {
-  const dt = Math.min(0.05, (now - last) / 1000); last = now; if (!paused) t += dt;
+  const realDt = (now - last) / 1000, dt = Math.min(0.1, realDt); last = now; if (!paused) t += dt;
   qualityFrames++;
   if (CONFIG.quality.adaptive && now - qualityWindowStart >= CONFIG.quality.sampleMs) {
     measuredFPS = qualityFrames * 1000 / (now - qualityWindowStart);
@@ -909,7 +1100,7 @@ function frameLoop(now) {
   const uF = Math.min(6 / 2.0, 6 * asp / 1.8);
   const project = (p, z) => {     // same projection as the vertex shader, before uShift
     const d = p.map((v, q) => v - pivot[q]), w = Math.max(6 / z - (R[2] * d[0] + R[5] * d[1] + R[8] * d[2]), 0.25);
-    return { y: (R[1] * d[0] + R[4] * d[1] + R[7] * d[2] + 0.08) * uF / w, w };
+    return { x: (R[0] * d[0] + R[3] * d[1] + R[6] * d[2]) * uF / asp / w, y: (R[1] * d[0] + R[4] * d[1] + R[7] * d[2] + 0.08) * uF / w, w };
   };
   const span = z => {             // vertical extent of the lilies and buds as drawn
     let lo = Infinity, hi = -Infinity;
@@ -932,6 +1123,15 @@ function frameLoop(now) {
   const pinned = -0.97 - cutAt(sp, rootY), centered = -(sp.lo + sp.hi) * 0.5;
   const settle = smooth(0.5, 0.05, (rootY - sp.lo) / Math.max((sp.hi - sp.lo) * 0.5, 1e-3));  // 0 while the stem base hides behind the flowers
   const shift = lerp(centered, pinned, settle);
+  bouquetTopPx = (1 - (sp.hi + shift)) * 0.5 * cv.height;
+  // text runs on real time once the intro reaches its start point, so slow devices don't delay it further
+  const msgStart = cam.introHold + cam.introSeconds * CONFIG.message.startAt;
+  if (msgClock < 0 && textReady() && t >= msgStart) msgClock = t - msgStart;   // non-zero only after a ?t= jump
+  else if (msgClock >= 0 && !paused) msgClock += Math.min(realDt, 0.25);
+  if (msgClock >= 0) msgAnthers = ANTHERS.map(a => {
+    const pr = project(a, viewZoom);
+    return { x: (pr.x + 1) * 0.5 * cv.width, y: (1 - (pr.y + shift)) * 0.5 * cv.height, w: pr.w };
+  });
   gl.depthMask(true);   // must be on, or the depth buffer is never cleared
   gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
@@ -959,6 +1159,7 @@ function frameLoop(now) {
   draw(dying.hair, gl.LINES);
   gl.blendFunc(gl.ONE, gl.ONE); gl.uniform1f(U.uAlpha, 1); gl.uniform1f(U.uBias, 0);
   draw(pollenBuf, gl.POINTS);
+  drawMessage(msgClock);
   requestAnimationFrame(frameLoop);
 }
 requestAnimationFrame(frameLoop);
