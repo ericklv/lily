@@ -36,8 +36,8 @@ const CONFIG = {
     gypsophila: { white: '#FAFAF5', cream: '#F5F1E7', stem: '#78916C' },
   },
   animation: { intensity: 1, lily: 1, eucalyptus: 0.72, alstroemeria: 0.92, gypsophila: 1.2 },
-  bouquet: { width: 3.1, height: 4.2, depth: 2.9, stemOpening: 1.0 },
-  camera: { fill: 1.12, introZoom: 1.12, introHold: 0.8, introSeconds: 10, introPitch: 1.2, introYaw: -1.1, zoomRange: [0.45, 2.4] },
+  bouquet: { width: 3.1, height: 4.2, depth: 2.9, stemOpening: 1.0, facing: Math.PI },  // facing turns the fullest side toward the viewer
+  camera: { fill: 1.12, introZoom: 1.0, introHold: 0.8, introSeconds: 16, introPitch: 1.2, introYaw: -1.1, finalPitch: 10 * Math.PI / 180, topSpace: 0.3, zoomRange: [0.45, 2.4], portraitOverflow: 1.35, stemVisible: { portrait: 0.35, landscape: 0.2 } },  // topSpace = screen fraction kept free above the bouquet; portraitOverflow lets tall screens crop the sides; stemVisible = on-screen share of the stems below the flowers
   melancholy: {
     wiltSeconds: 150, wiltStart: 0.4,              // dying lily fades in real time from wiltStart to 1
     dyingDrops: [[0.58, 0], [0.7, 3], [0.82, 1], [0.93, 4]],  // [wither, petal index]
@@ -299,12 +299,17 @@ function addStem(a, ctrl, b, rad, nPts = 4200, color = [0.22, 0.42, 0.13]) {
   }
 }
 
+// rotate about Y before colors are baked, since front/back tint and lighting assume a viewer on +Z
+function faceY(v) {
+  const c = Math.cos(CONFIG.bouquet.facing), s = Math.sin(CONFIG.bouquet.facing);
+  return [v[0] * c + v[2] * s, v[1], -v[0] * s + v[2] * c];
+}
 function layoutPoint(p) {
-  return [
+  return faceY([
     p[0] * CONFIG.bouquet.width / 3.8 * CONFIG.bouquet.stemOpening,
     p[1] * CONFIG.bouquet.height / 4.8,
     p[2] * CONFIG.bouquet.depth / 3.6 * CONFIG.bouquet.stemOpening,
-  ];
+  ]);
 }
 function curveTangent(a, ctrl, b, t) {
   const m = 1 - t;
@@ -409,9 +414,10 @@ function addGypsophilaFlower(center, axis, size) {
   }
 }
 
-let scenePivot = [0, 0, 0], sceneExtent = [1, 1, 1], DYING;
+let scenePivot = [0, 0, 0], sceneExtent = [1, 1, 1], sceneRoot = [0, 0, 0], stemTopY = 0, LILY_HEADS = [], headCenter = [0, 0, 0], headExtent = [1, 1, 1], DYING;
 function buildScene() {
   const root = layoutPoint([0, -1.72, 0]);
+  sceneRoot = root;
   const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
   const include = (p, r = 0) => { for (let q = 0; q < 3; q++) { lo[q] = Math.min(lo[q], p[q] - r); hi[q] = Math.max(hi[q], p[q] + r); } };
   const tiePoint = (i, n) => {
@@ -422,7 +428,7 @@ function buildScene() {
     const mid = mix3(a, b, 0.5), side = norm([Math.cos(phase + Math.PI * 0.5), 0, Math.sin(phase + Math.PI * 0.5)]);
     return [mid[0] + side[0] * bend, mid[1] + 0.08, mid[2] + side[2] * bend];
   };
-  const flowerAxis = (angle, tilt) => norm([Math.cos(angle) * Math.sin(tilt), Math.cos(tilt), Math.sin(angle) * Math.sin(tilt)]);
+  const flowerAxis = (angle, tilt) => faceY(norm([Math.cos(angle) * Math.sin(tilt), Math.cos(tilt), Math.sin(angle) * Math.sin(tilt)]));
   const alignedControl = (end, axis, reach = 0.42) => [end[0] - axis[0] * reach, end[1] - axis[1] * reach, end[2] - axis[2] * reach];
   const templates = (source, count) => Array.from({ length: count }, (_, i) => {
     const t = source[i % source.length], turn = Math.floor(i / source.length);
@@ -535,6 +541,8 @@ function buildScene() {
       addStem(start, ctrl, center, 0.023, density('lily', 3000));
       SPECIES_STATS.lily.stems++;
       include(center, f.L * CONFIG.scale.lily);
+      stemTopY += center[1] / (openLilies.length + partialLilies.length + buds.length);
+      LILY_HEADS.push({ c: center, r: f.L * CONFIG.scale.lily });
       if (buds.includes(f)) addBud(center, stemAxis, f.L * CONFIG.scale.lily, density('lily', f.n));
       else if (partialLilies.includes(f)) addLily(center, stemAxis, f.L * CONFIG.scale.lily, { n: density('lily', f.n), hair: Math.round(f.hair * CONFIG.density.lily), opening: f.opening });
       else addLily(center, stemAxis, f.L * CONFIG.scale.lily, { n: density('lily', f.n), hair: Math.round(f.hair * CONFIG.density.lily), opening: 1 });
@@ -550,9 +558,9 @@ function buildScene() {
       addStem(start, ctrl, center, 0.021, density('lily', 3000));
       SPECIES_STATS.lily.stems++; SPECIES_STATS.lily.flowers++;
       include(center, L);
-      return { center, stemAxis: curveTangent(start, ctrl, center, 0.995), out: [Math.cos(angle), 0, Math.sin(angle)], L };
+      return { center, stemAxis: curveTangent(start, ctrl, center, 0.995), out: faceY([Math.cos(angle), 0, Math.sin(angle)]), L };
     };
-    DYING = place(2.45, 1.5, 1.0, flowerAxis(2.45, 70 * Math.PI / 180), 0.8, 2);
+    DYING = place(-2.75, 1.62, 0.75, flowerAxis(-2.75, 72 * Math.PI / 180), 0.8, 2);
   });
 
   // Stage 3: airy, multi-level gypsophila fills only the rear and side gaps.
@@ -595,6 +603,9 @@ function buildScene() {
     }
   });
 
+  headCenter = lo.map((v, q) => (v + hi[q]) * 0.5);
+  headExtent = hi.map((v, q) => (v - lo[q]) * 0.5);
+  include(root, 0.05);
   scenePivot = lo.map((v, q) => (v + hi[q]) * 0.5);
   sceneExtent = hi.map((v, q) => (v - lo[q]) * 0.5);
   const bins = new Map(), bh = 0.022;
@@ -621,7 +632,7 @@ sampleSurface = false; recordAnthers = false;
 
 const VS = `
 attribute vec3 aPos, aCol, aVec; attribute vec2 aSF;
-uniform mat3 uR; uniform vec3 uPivot; uniform vec4 uMotion; uniform float uT, uF, uAsp, uPs, uAlpha, uBias, uHair, uZoom, uWind;
+uniform mat3 uR; uniform vec3 uPivot; uniform vec4 uMotion; uniform float uT, uF, uAsp, uPs, uAlpha, uBias, uHair, uZoom, uWind, uShift;
 varying vec4 vC;
 vec3 flow(vec3 p, float t){
   return vec3(
@@ -645,7 +656,7 @@ void main(){
   p += tip * hv;
   vec3 q = uR * (p - uPivot);
   float w = max(6.0/uZoom - q.z, 0.25);
-  gl_Position = vec4(q.x*uF/uAsp, (q.y + 0.08)*uF, (-q.z*0.15 - uBias)*w, w);
+  gl_Position = vec4(q.x*uF/uAsp, (q.y + 0.08)*uF + uShift*w, (-q.z*0.15 - uBias)*w, w);
   gl_PointSize = uPs * 6.0 / w;
   vC = vec4(aCol, uAlpha * (1.0 - 0.45*tip));
 }`;
@@ -655,7 +666,7 @@ const prog = gl.createProgram();
 gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
 gl.linkProgram(prog); gl.useProgram(prog);
 const loc = {}; for (const n of ['aPos', 'aCol', 'aVec', 'aSF']) loc[n] = gl.getAttribLocation(prog, n);
-const U = {}; for (const n of ['uR', 'uPivot', 'uMotion', 'uT', 'uF', 'uAsp', 'uPs', 'uAlpha', 'uBias', 'uHair', 'uZoom', 'uWind']) U[n] = gl.getUniformLocation(prog, n);
+const U = {}; for (const n of ['uR', 'uPivot', 'uMotion', 'uT', 'uF', 'uAsp', 'uPs', 'uAlpha', 'uBias', 'uHair', 'uZoom', 'uWind', 'uShift']) U[n] = gl.getUniformLocation(prog, n);
 
 function compactVertices(arr, fractions, pairSize = 1) {
   const out = new Float32Array(arr.length); let used = 0, stride = 11 * pairSize;
@@ -803,9 +814,18 @@ addEventListener('resize', resize); resize();
 
 let cameraYaw = 0, cameraPitch = 0, zoom = 1, viewZoom = zoom, userZoomed = false;
 // zoom at which the flower heads fit the viewport for this aspect ratio (matches uF and w in the vertex shader)
-function fitZoom(asp) {
+const stemVisibleFor = asp => lerp(CONFIG.camera.stemVisible.portrait, CONFIG.camera.stemVisible.landscape, smooth(0.6, 1.2, asp));
+// zoom at which the flower heads seen from above (a disc of radius R) fit the viewport
+function discZoom(asp) {
+  const uF = Math.min(6 / 2.0, 6 * asp / 1.8), R = Math.max(headExtent[0], headExtent[2]);
+  const overflow = lerp(CONFIG.camera.portraitOverflow, 1, smooth(0.6, 1, asp));
+  return 6 / (Math.max(R * uF / asp / overflow, R * uF) / 0.9 + R * 0.5);
+}
+// zoom at which the bouquet width fits the viewport (sides may overflow on tall screens)
+function widthZoom(asp) {
   const uF = Math.min(6 / 2.0, 6 * asp / 1.8), R = Math.max(sceneExtent[0], sceneExtent[2]);
-  return 6 / (Math.max(R * uF / asp, sceneExtent[1] * uF) / 0.92 + R * 0.5);
+  const overflow = lerp(CONFIG.camera.portraitOverflow, 1, smooth(0.6, 1, asp));
+  return 6 / (R * uF / asp / overflow / 0.92 + R * 0.5);
 }
 const zoomBy = f => { if (!userZoomed) { zoom = viewZoom; userZoomed = true; } zoom = clamp(zoom * f, ...CONFIG.camera.zoomRange); };
 const pointers = new Map();
@@ -881,18 +901,43 @@ function frameLoop(now) {
   if (!paused) { stepFalling(dt); stepPollen(dt); }
   const asp = cv.width / cv.height, cam = CONFIG.camera;
   const intro = smooth(0, 1, (t - cam.introHold) / cam.introSeconds), away = 1 - intro;
-  viewZoom = userZoomed ? zoom : fitZoom(asp) * cam.fill * lerp(cam.introZoom, 1, intro);
   const pivot = scenePivot;
-  const ay = cameraYaw + cam.introYaw * away + Math.sin(t * 0.23) * 0.06, ax = clamp(cameraPitch + cam.introPitch * away + Math.sin(t * 0.17 + 1) * 0.025, -1.5, 1.5);
+  const ay = cameraYaw + cam.introYaw * away + Math.sin(t * 0.23) * 0.06, ax = clamp(cameraPitch + lerp(cam.finalPitch, cam.introPitch, away) + Math.sin(t * 0.17 + 1) * 0.025, -1.5, 1.5);
   const cy = Math.cos(ay), sy = Math.sin(ay), cx = Math.cos(ax), sx = Math.sin(ax);
   // R = Rx * Ry  (column-major)
   const R = [cy, sx * sy, -cx * sy, 0, cx, sx, sy, -sx * cy, cx * cy];
+  const uF = Math.min(6 / 2.0, 6 * asp / 1.8);
+  const project = (p, z) => {     // same projection as the vertex shader, before uShift
+    const d = p.map((v, q) => v - pivot[q]), w = Math.max(6 / z - (R[2] * d[0] + R[5] * d[1] + R[8] * d[2]), 0.25);
+    return { y: (R[1] * d[0] + R[4] * d[1] + R[7] * d[2] + 0.08) * uF / w, w };
+  };
+  const span = z => {             // vertical extent of the lilies and buds as drawn
+    let lo = Infinity, hi = -Infinity;
+    for (const h of LILY_HEADS) { const pr = project(h.c, z), r = h.r * uF / pr.w; lo = Math.min(lo, pr.y - r); hi = Math.max(hi, pr.y + r); }
+    return { lo, hi };
+  };
+  // screen-space cut: keep only a share of the stem run between the flowers' bottom edge and the stem base
+  const cutAt = (sp, rootY) => sp.lo - stemVisibleFor(asp) * Math.max(0, sp.lo - rootY);
+  // frame: flowers top down to the stem cut fit below the reserved top band, and the width fits the screen
+  let zHeight = widthZoom(asp);
+  for (let i = 0; i < 3; i++) {
+    const sp = span(zHeight), h = sp.hi - cutAt(sp, project(sceneRoot, zHeight).y);
+    zHeight *= clamp(1.9 * (1 - cam.topSpace) / Math.max(h, 1e-3), 0.5, 2);
+  }
+  const zFrame = Math.min(widthZoom(asp) * cam.fill, zHeight);
+  viewZoom = userZoomed ? zoom : lerp(Math.min(discZoom(asp) * cam.introZoom, zFrame), zFrame, intro);
+  // keep stem ends off screen: start centered on the flowers, then pin the lower of the stem cut and the flowers'
+  // bottom edge to the bottom border before any stem can emerge below the flowers
+  const sp = span(viewZoom), rootY = project(sceneRoot, viewZoom).y;
+  const pinned = -0.97 - cutAt(sp, rootY), centered = -(sp.lo + sp.hi) * 0.5;
+  const settle = smooth(0.5, 0.05, (rootY - sp.lo) / Math.max((sp.hi - sp.lo) * 0.5, 1e-3));  // 0 while the stem base hides behind the flowers
+  const shift = lerp(centered, pinned, settle);
   gl.depthMask(true);   // must be on, or the depth buffer is never cleared
   gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
   gl.uniformMatrix3fv(U.uR, false, R); gl.uniform3fv(U.uPivot, pivot); gl.uniform1f(U.uZoom, viewZoom);
   gl.uniform4fv(U.uMotion, [CONFIG.animation.lily, CONFIG.animation.eucalyptus, CONFIG.animation.alstroemeria, CONFIG.animation.gypsophila]);
-  gl.uniform1f(U.uWind, CONFIG.animation.intensity);
+  gl.uniform1f(U.uWind, CONFIG.animation.intensity); gl.uniform1f(U.uShift, shift);
   gl.uniform1f(U.uT, t); gl.uniform1f(U.uAsp, asp);
   gl.uniform1f(U.uF, Math.min(6 / 2.0, 6 * asp / 1.8));
   gl.uniform1f(U.uPs, Math.max(1.6, Math.min(cv.height, cv.width * 1.2) / 900 * 2.5) * (qualityLevel === 2 ? 1.15 : 1));
